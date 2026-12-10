@@ -9,14 +9,18 @@ from facturas import FacturasTab, pedir_sesion
 from database import (
     HOJA_CUENTAS_COLUMNAS,
     HOJA_CUENTAS_TITULO,
+    actualizar_pago,
+    actualizar_trabajador,
     crear_trabajador,
     db,
     eliminar_cuenta,
     generar_nomina_semana,
+    get_iva_porcentaje,
     guardar_asistencia,
     guardar_cuenta,
     init_db,
     listar_asistencia,
+    listar_asistencia_rango,
     listar_camiones,
     listar_pagos,
     listar_salidas,
@@ -24,14 +28,14 @@ from database import (
     marcar_asistencia_dia,
     marcar_pago,
     nombre_jefe,
-    get_iva_porcentaje,
     obtener_cuenta,
     obtener_hoja_semanal,
-    set_iva_porcentaje,
+    obtener_pago,
     registrar_camion as db_registrar_camion,
     registrar_salida,
     registrar_venta_dia_since,
     resumen_app,
+    set_iva_porcentaje,
     today_iso,
     toggle_trabajador,
 )
@@ -171,12 +175,9 @@ class CuentaDialog(tk.Toplevel):
                 "creditos_esp": self.entries["creditos_esp"].get().strip(),
                 "aplica_iva": self.aplica_iva.get(),
             }
-            if data["fecha"] < self.inicio or data["fecha"] > self.fin:
-                if not messagebox.askyesno(
-                    "Fuera de la semana",
-                    "La fecha esta fuera del rango seleccionado. ¿Guardar igual?",
-                ):
-                    return
+            if data["fecha"] > today_iso():
+                messagebox.showerror("Fecha", "No se pueden registrar fechas futuras.", parent=self)
+                return
             if self.row:
                 data["id"] = self.row["id"]
             with db() as conn:
@@ -395,7 +396,7 @@ class ElManaApp(tk.Tk):
         self.panel_cards.pack(fill="x")
         self.panel_labels = {}
         for key, title in [
-            ("inventario", "Inventario (cajas)"),
+            ("inventario", "Inventario (toneladas)"),
             ("hoja_valor_neto", "Valor neto (hoja)"),
             ("hoja_ingresos", "Ingresos hoja"),
             ("hoja_gastos", "Gastos hoja"),
@@ -573,7 +574,10 @@ class ElManaApp(tk.Tk):
         for i, (lbl, w) in enumerate(campos):
             ttk.Label(grid, text=lbl).grid(row=0, column=i, sticky="w", padx=4)
             w.grid(row=1, column=i, padx=4, pady=2)
-        ttk.Button(form, text="Agregar", command=self.add_trabajador).pack(anchor="w", pady=6)
+        btns_t = ttk.Frame(form)
+        btns_t.pack(anchor="w", pady=6)
+        ttk.Button(btns_t, text="Agregar", command=self.add_trabajador).pack(side="left", padx=2)
+        ttk.Button(btns_t, text="Guardar cambios del seleccionado", command=self.editar_trabajador).pack(side="left", padx=2)
 
         self.tree_trab = ttk.Treeview(
             tab,
@@ -592,7 +596,11 @@ class ElManaApp(tk.Tk):
             self.tree_trab.heading(c, text=t)
             self.tree_trab.column(c, width=w)
         self.tree_trab.pack(fill="both", expand=True, pady=8)
-        ttk.Button(tab, text="Activar / desactivar seleccionado", command=self.toggle_sel_trabajador).pack(anchor="w")
+        acc_t = ttk.Frame(tab)
+        acc_t.pack(fill="x")
+        ttk.Button(acc_t, text="Cargar para corregir", command=self.cargar_trabajador).pack(side="left", padx=2)
+        ttk.Button(acc_t, text="Activar / desactivar seleccionado", command=self.toggle_sel_trabajador).pack(side="left", padx=2)
+        self.edit_trab_id = None
 
     def add_trabajador(self):
         nombre = self.trab_nombre.get().strip()
@@ -611,6 +619,48 @@ class ElManaApp(tk.Tk):
             cedula=self.trab_cedula.get().strip(),
             telefono=self.trab_tel.get().strip(),
         )
+        self.trab_nombre.delete(0, "end")
+        self.trab_cedula.delete(0, "end")
+        self.trab_tel.delete(0, "end")
+        self.trab_tarifa.delete(0, "end")
+        self.edit_trab_id = None
+        self.refresh_all()
+
+    def cargar_trabajador(self):
+        sel = self.tree_trab.selection()
+        if not sel:
+            messagebox.showinfo("Trabajadores", "Seleccione una persona.")
+            return
+        fila = next(r for r in listar_trabajadores() if str(r["id"]) == sel[0])
+        self.edit_trab_id = fila["id"]
+        for e, val in (
+            (self.trab_nombre, fila["nombre"]),
+            (self.trab_cedula, fila["cedula"] or ""),
+            (self.trab_tel, fila["telefono"] or ""),
+            (self.trab_tarifa, str(fila["tarifa_diaria"] or 0)),
+        ):
+            e.delete(0, "end")
+            e.insert(0, val)
+        self.trab_cargo.set(fila["cargo"] or "Cosechador")
+
+    def editar_trabajador(self):
+        if not self.edit_trab_id:
+            messagebox.showinfo("Trabajadores", "Seleccione una persona y pulse Cargar para corregir.")
+            return
+        try:
+            tarifa = parse_num(self.trab_tarifa.get())
+            actualizar_trabajador(
+                self.edit_trab_id,
+                self.trab_nombre.get(),
+                tarifa,
+                cargo=self.trab_cargo.get() or "Cosechador",
+                cedula=self.trab_cedula.get().strip(),
+                telefono=self.trab_tel.get().strip(),
+            )
+        except ValueError as ex:
+            messagebox.showerror("Trabajadores", str(ex))
+            return
+        self.edit_trab_id = None
         self.trab_nombre.delete(0, "end")
         self.trab_cedula.delete(0, "end")
         self.trab_tel.delete(0, "end")
@@ -648,14 +698,19 @@ class ElManaApp(tk.Tk):
     def _build_asistencia_tab(self):
         tab = ttk.Frame(self.nb, padding=8)
         self.nb.add(tab, text="Asistencia")
+        ttk.Label(
+            tab,
+            text="La asistencia se ve por fechas de la semana. Marque cada día para que la nómina cuente todos los días trabajados.",
+        ).pack(anchor="w")
         row = ttk.Frame(tab)
-        row.pack(fill="x")
-        ttk.Label(row, text="Fecha").pack(side="left")
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="Día a marcar").pack(side="left")
         self.asist_fecha = ttk.Entry(row, width=12)
         self.asist_fecha.insert(0, fmt_date_display(today_iso()))
         self.asist_fecha.pack(side="left", padx=6)
-        ttk.Button(row, text="Cargar", command=self.refresh_asistencia).pack(side="left")
-        ttk.Button(row, text="Todos presentes", command=self.marcar_presentes).pack(side="left", padx=8)
+        ttk.Button(row, text="Cargar día", command=self.refresh_asistencia_dia).pack(side="left")
+        ttk.Button(row, text="Todos presentes ese día", command=self.marcar_presentes).pack(side="left", padx=8)
+        ttk.Button(row, text="Lun a sáb presentes en la semana", command=self.marcar_semana).pack(side="left", padx=8)
         self.lbl_asist = ttk.Label(row, text="")
         self.lbl_asist.pack(side="left", padx=12)
 
@@ -663,7 +718,7 @@ class ElManaApp(tk.Tk):
             tab,
             columns=("nombre", "cargo", "presente", "motivo"),
             show="headings",
-            height=16,
+            height=8,
         )
         for c, t, w in [
             ("nombre", "Nombre", 180),
@@ -673,10 +728,28 @@ class ElManaApp(tk.Tk):
         ]:
             self.tree_asist.heading(c, text=t)
             self.tree_asist.column(c, width=w)
-        self.tree_asist.pack(fill="both", expand=True, pady=8)
+        self.tree_asist.pack(fill="both", expand=True, pady=4)
         self.tree_asist.bind("<Double-1>", self._toggle_asist_row)
-        ttk.Label(tab, text="Doble clic en una fila para marcar presente / ausente. Luego Guardar.").pack(anchor="w")
-        ttk.Button(tab, text="Guardar asistencia", command=self.guardar_asist).pack(anchor="w", pady=6)
+        ttk.Label(tab, text="Doble clic para presente/ausente. Luego Guardar el día. Abajo se ve toda la semana.").pack(anchor="w")
+        ttk.Button(tab, text="Guardar asistencia del día", command=self.guardar_asist).pack(anchor="w", pady=4)
+
+        ttk.Label(tab, text="Asistencia de la semana (por fechas)", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(8, 2))
+        self.tree_asist_sem = ttk.Treeview(
+            tab,
+            columns=("fecha", "nombre", "cargo", "presente", "motivo"),
+            show="headings",
+            height=8,
+        )
+        for c, t, w in [
+            ("fecha", "Fecha", 100),
+            ("nombre", "Nombre", 180),
+            ("cargo", "Cargo", 110),
+            ("presente", "Presente", 80),
+            ("motivo", "Motivo", 240),
+        ]:
+            self.tree_asist_sem.heading(c, text=t)
+            self.tree_asist_sem.column(c, width=w)
+        self.tree_asist_sem.pack(fill="both", expand=True)
         self._asist_state = {}
 
     def _toggle_asist_row(self, _event=None):
@@ -727,11 +800,31 @@ class ElManaApp(tk.Tk):
         marcar_asistencia_dia(fecha, presente=True)
         self.refresh_asistencia()
 
+    def marcar_semana(self):
+        try:
+            inicio, fin = self._get_range()
+        except ValueError as ex:
+            messagebox.showerror("Error", str(ex))
+            return
+        d0 = datetime.strptime(inicio, "%Y-%m-%d").date()
+        d1 = datetime.strptime(fin, "%Y-%m-%d").date()
+        dia = d0
+        while dia <= d1:
+            if dia.weekday() < 6:
+                marcar_asistencia_dia(dia.isoformat(), presente=True)
+            dia += timedelta(days=1)
+        self.refresh_asistencia()
+        messagebox.showinfo("Asistencia", "Se marcaron presentes de lunes a sábado de la semana.")
+
+    def refresh_asistencia_dia(self):
+        self.refresh_asistencia()
+
     def refresh_asistencia(self):
         if not hasattr(self, "tree_asist"):
             return
         try:
             fecha = parse_date_input(self.asist_fecha.get())
+            inicio, fin = self._get_range()
         except ValueError:
             return
         workers, registros, resumen = listar_asistencia(fecha)
@@ -749,8 +842,22 @@ class ElManaApp(tk.Tk):
                 values=(w["nombre"], w["cargo"], "Sí" if presente else "No", motivo or ""),
             )
         self.lbl_asist.config(
-            text=f"Presentes: {resumen['presentes'] or 0}   Ausentes: {resumen['ausentes'] or 0}"
+            text=f"Día {fmt_date_display(fecha)}  Presentes: {resumen['presentes'] or 0}   Ausentes: {resumen['ausentes'] or 0}"
         )
+        for i in self.tree_asist_sem.get_children():
+            self.tree_asist_sem.delete(i)
+        for r in listar_asistencia_rango(inicio, fin):
+            self.tree_asist_sem.insert(
+                "",
+                "end",
+                values=(
+                    fmt_date_display(r["fecha"]),
+                    r["nombre"],
+                    r["cargo"] or "",
+                    "Sí" if r["presente"] else "No",
+                    r["motivo_ausencia"] or "",
+                ),
+            )
 
     def _build_pagos_tab(self):
         tab = ttk.Frame(self.nb, padding=8)

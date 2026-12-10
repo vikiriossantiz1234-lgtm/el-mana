@@ -244,6 +244,9 @@ def _migrate_schema(conn):
         "INSERT OR IGNORE INTO config (clave, valor) VALUES ('iva_porcentaje', ?)",
         (str(IVA_PORCENTAJE_DEFECTO),),
     )
+    if not _column_exists(conn, "usuarios", "puede_facturar"):
+        conn.execute("ALTER TABLE usuarios ADD COLUMN puede_facturar INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE usuarios SET puede_facturar = 1 WHERE rol = 'administrador'")
 
 
 def _iva_pct_conn(conn):
@@ -299,6 +302,7 @@ def inventario_actual(conn):
         SELECT
             COALESCE((SELECT SUM(cantidad_cajas) FROM camiones), 0)
             - COALESCE((SELECT SUM(cantidad_cajas) FROM salidas), 0) AS stock
+        -- cantidad_cajas guarda toneladas (campo histórico)
         """,
     )
     return float(row["stock"] or 0)
@@ -608,7 +612,7 @@ def _sync_cuenta_camion(conn, camion_id, fecha, placa, cajas, precio):
             "gastos": total_compra,
             "gastos_esp": f"Compra camión {placa or '—'}",
             "entradas": cajas,
-            "entradas_esp": f"Llegada camión {placa or ''}".strip(),
+            "entradas_esp": f"Llegada camión {placa or ''} ({cajas:g} t)".strip(),
             "activos": 0,
             "activos_esp": "",
             "creditos": 0,
@@ -621,7 +625,7 @@ def _sync_cuenta_camion(conn, camion_id, fecha, placa, cajas, precio):
 
 def registrar_camion(fecha, placa, conductor, cantidad_cajas, precio_compra_caja, sync_hoja=True):
     if cantidad_cajas <= 0:
-        raise ValueError("La cantidad de cajas debe ser mayor a cero.")
+        raise ValueError("Las toneladas deben ser mayores a cero.")
     with db() as conn:
         cur = conn.execute(
             """
@@ -675,7 +679,7 @@ def registrar_salida(fecha, cantidad_cajas, destino, precio_venta_caja, sitio=SI
     with db() as conn:
         stock = inventario_actual(conn)
         if cantidad_cajas > stock:
-            raise ValueError(f"Inventario insuficiente. Disponible: {stock:,.0f} cajas.")
+            raise ValueError(f"Inventario insuficiente. Disponible: {stock:g} toneladas.")
         cur = conn.execute(
             """
             INSERT INTO salidas (fecha, cantidad_cajas, destino, precio_venta_caja, camion_id, notas, creado_en, sitio)
@@ -737,6 +741,20 @@ def listar_trabajadores():
         )
 
 
+def actualizar_trabajador(worker_id, nombre, tarifa_diaria, cargo="Cosechador", cedula="", telefono=""):
+    if not (nombre or "").strip():
+        raise ValueError("El nombre es obligatorio.")
+    with db() as conn:
+        conn.execute(
+            """
+            UPDATE trabajadores
+            SET nombre = ?, tarifa_diaria = ?, cargo = ?, cedula = ?, telefono = ?
+            WHERE id = ?
+            """,
+            (nombre.strip(), tarifa_diaria, cargo, cedula, telefono, worker_id),
+        )
+
+
 def toggle_trabajador(worker_id):
     with db() as conn:
         conn.execute(
@@ -767,11 +785,84 @@ def listar_pagos():
         )
 
 
-def marcar_pago(pago_id):
+def marcar_pago(pago_id, pagado=True):
     with db() as conn:
+        if pagado:
+            conn.execute(
+                "UPDATE pagos SET pagado = 1, fecha_pago = ? WHERE id = ?",
+                (today_iso(), pago_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE pagos SET pagado = 0, fecha_pago = NULL WHERE id = ?",
+                (pago_id,),
+            )
+
+
+def obtener_pago(pago_id):
+    with db() as conn:
+        return fetch_one(
+            conn,
+            """
+            SELECT p.*, t.nombre AS trabajador_nombre, t.cargo, t.tarifa_diaria
+            FROM pagos p
+            JOIN trabajadores t ON t.id = p.trabajador_id
+            WHERE p.id = ?
+            """,
+            (pago_id,),
+        )
+
+
+def actualizar_pago(pago_id, dias_trabajados, monto=None, notas=None):
+    dias = int(dias_trabajados)
+    if dias < 0:
+        raise ValueError("Los días no pueden ser negativos.")
+    with db() as conn:
+        pago = fetch_one(
+            conn,
+            """
+            SELECT p.*, t.tarifa_diaria, t.nombre
+            FROM pagos p JOIN trabajadores t ON t.id = p.trabajador_id
+            WHERE p.id = ?
+            """,
+            (pago_id,),
+        )
+        if not pago:
+            raise ValueError("El pago no existe.")
+        if monto is None:
+            monto = dias * float(pago["tarifa_diaria"] or 0)
         conn.execute(
-            "UPDATE pagos SET pagado = 1, fecha_pago = ? WHERE id = ?",
-            (today_iso(), pago_id),
+            """
+            UPDATE pagos SET dias_trabajados = ?, monto = ?, notas = COALESCE(?, notas)
+            WHERE id = ?
+            """,
+            (dias, float(monto), notas, pago_id),
+        )
+        conn.execute(
+            """
+            UPDATE cuentas SET gastos = ?, gastos_esp = ?
+            WHERE referencia_tipo = 'pago' AND referencia_id = ?
+            """,
+            (float(monto), f"Pago {pago['nombre']} ({dias} días)", pago_id),
+        )
+        row = fetch_one(conn, "SELECT * FROM cuentas WHERE referencia_tipo = 'pago' AND referencia_id = ?", (pago_id,))
+        if row:
+            gan = calcular_ganancia_fila(row["ingreso"], monto, row["entradas"], row["activos"], row["creditos"])
+            conn.execute("UPDATE cuentas SET ganancias = ? WHERE id = ?", (gan, row["id"]))
+
+
+def listar_asistencia_rango(inicio, fin):
+    with db() as conn:
+        return fetch_all(
+            conn,
+            """
+            SELECT a.*, t.nombre, t.cargo
+            FROM asistencia a
+            JOIN trabajadores t ON t.id = a.trabajador_id
+            WHERE a.fecha BETWEEN ? AND ?
+            ORDER BY a.fecha ASC, CASE t.cargo WHEN 'Jefe' THEN 0 ELSE 1 END, t.nombre
+            """,
+            (inicio, fin),
         )
 
 
@@ -864,6 +955,23 @@ def generar_nomina_semana(inicio, fin, sync_hoja=True):
                 (w["id"], inicio, fin),
             )
             if exists:
+                conn.execute(
+                    "UPDATE pagos SET dias_trabajados = ?, monto = ? WHERE id = ?",
+                    (nom["dias_trabajados"], nom["monto"], exists["id"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE cuentas SET gastos = ?, gastos_esp = ?
+                    WHERE referencia_tipo = 'pago' AND referencia_id = ?
+                    """,
+                    (
+                        nom["monto"],
+                        f"Pago {w['nombre']} ({nom['dias_trabajados']} días)",
+                        exists["id"],
+                    ),
+                )
+                generados += 1
+                total += nom["monto"]
                 continue
             cur = conn.execute(
                 """

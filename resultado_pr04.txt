@@ -1,0 +1,16 @@
+PR-04: tiempo de respuesta de las búsquedas
+Fecha de la prueba: 05/12/2026 16:20
+Equipo: Windows 11 | Python 3.13.13 | SQLite 3.50.4
+Facturas en la base de prueba: 10.008
+Carga de las facturas de prueba: 0.31 s
+Cada consulta se repite 5 veces. Límite RNF-02: menos de 3 s.
+
+Consulta                                 Resultados  Mediana (s)  Máximo (s)  Cumple
+--------------------------------------------------------------------------------------
+Por NIT o cédula                                 27        0.015       0.015  Sí
+Por razón social (parcial)                      268        0.017       0.018  Sí
+Por número de factura                             1        0.014       0.015  Sí
+Por rango de fechas (últimos 30 días)           257        0.007       0.013  Sí
+Con filtros combinados                          171        0.013       0.015  Sí
+
+Resultado: CUMPLE el requisito RNF-02 en todas las consultas.

@@ -30,6 +30,20 @@ CATEGORIAS = ("fertilizantes", "fungicidas", "empaques", "venta de banano", "otr
 TIPOS = ("compra", "venta")
 
 
+def _fmt_tamano(n):
+    try:
+        n = int(n or 0)
+    except (TypeError, ValueError):
+        return "—"
+    if n <= 0:
+        return "—"
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f" {n / 1024:.1f} KB".strip()
+    return f"{n / (1024 * 1024):.2f} MB"
+
+
 def hash_password(password: str, salt: str | None = None):
     if salt is None:
         salt = secrets.token_hex(16)
@@ -49,7 +63,18 @@ def autenticar(usuario: str, password: str):
     _salt, digest = hash_password(password, row["salt"])
     if digest != row["password_hash"]:
         return None
-    return {"id": row["id"], "usuario": row["usuario"], "nombre": row["nombre"], "rol": row["rol"]}
+    puede = row["rol"] == "administrador"
+    try:
+        puede = bool(row["puede_facturar"]) or puede
+    except (IndexError, KeyError):
+        pass
+    return {
+        "id": row["id"],
+        "usuario": row["usuario"],
+        "nombre": row["nombre"],
+        "rol": row["rol"],
+        "puede_facturar": 1 if puede else 0,
+    }
 
 
 def hay_usuarios() -> bool:
@@ -57,7 +82,7 @@ def hay_usuarios() -> bool:
         return fetch_one(conn, "SELECT id FROM usuarios LIMIT 1") is not None
 
 
-def crear_usuario(usuario: str, nombre: str, password: str, rol: str = "administrador"):
+def crear_usuario(usuario: str, nombre: str, password: str, rol: str = "administrador", puede_facturar=None):
     usuario = (usuario or "").strip().lower()
     nombre = (nombre or "").strip()
     if not usuario or not nombre:
@@ -66,6 +91,8 @@ def crear_usuario(usuario: str, nombre: str, password: str, rol: str = "administ
         raise ValueError("La contraseña debe tener al menos 6 caracteres.")
     if rol not in ("administrador", "consulta"):
         raise ValueError("Rol no válido.")
+    if puede_facturar is None:
+        puede_facturar = 1 if rol == "administrador" else 0
     salt, digest = hash_password(password)
     with db() as conn:
         existe = fetch_one(conn, "SELECT id FROM usuarios WHERE usuario = ?", (usuario,))
@@ -73,15 +100,38 @@ def crear_usuario(usuario: str, nombre: str, password: str, rol: str = "administ
             raise ValueError("Ese usuario ya existe.")
         conn.execute(
             """
-            INSERT INTO usuarios (usuario, nombre, rol, salt, password_hash)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO usuarios (usuario, nombre, rol, salt, password_hash, puede_facturar)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (usuario, nombre, rol, salt, digest),
+            (usuario, nombre, rol, salt, digest, 1 if puede_facturar else 0),
         )
+
+
+def listar_usuarios():
+    with db() as conn:
+        return fetch_all(conn, "SELECT id, usuario, nombre, rol, activo, puede_facturar FROM usuarios ORDER BY rol, usuario")
+
+
+def asignar_puede_facturar(user_id, puede):
+    with db() as conn:
+        conn.execute("UPDATE usuarios SET puede_facturar = ? WHERE id = ?", (1 if puede else 0, user_id))
+
+
+def cambiar_activo_usuario(user_id, activo):
+    with db() as conn:
+        conn.execute("UPDATE usuarios SET activo = ? WHERE id = ?", (1 if activo else 0, user_id))
 
 
 def es_admin(usuario) -> bool:
     return bool(usuario) and usuario.get("rol") == "administrador"
+
+
+def puede_subir_facturas(usuario) -> bool:
+    if not usuario:
+        return False
+    if usuario.get("rol") == "administrador":
+        return True
+    return bool(usuario.get("puede_facturar"))
 
 
 def _nit_limpio(nit: str) -> str:
@@ -161,8 +211,8 @@ def _parse_fecha(text) -> date:
 
 
 def guardar_factura(data: dict, usuario: dict, factura_id=None):
-    if not es_admin(usuario):
-        raise ValueError("Solo el administrador puede registrar o editar facturas.")
+    if not puede_subir_facturas(usuario):
+        raise ValueError("Solo el administrador o las personas que él autorice pueden registrar facturas.")
     limpio = validar_factura(data, factura_id)
     ahora = now_iso()
     quien = usuario["usuario"]
@@ -332,6 +382,7 @@ def exportar_csv(filas, destino: Path):
                 "anulado_en",
                 "motivo_anulacion",
                 "soporte",
+                "soporte_kb",
             ]
         )
         for f in filas:
@@ -355,6 +406,7 @@ def exportar_csv(filas, destino: Path):
                     f["anulado_en"] or "",
                     f["motivo_anulacion"] or "",
                     f["soporte_ruta"] or "",
+                    f["soporte_tamano"] or 0,
                 ]
             )
         writer.writerow([])
@@ -371,8 +423,8 @@ def exportar_csv(filas, destino: Path):
 
 
 def adjuntar_soporte(factura_id: int, origen: Path, usuario: dict):
-    if not es_admin(usuario):
-        raise ValueError("Solo el administrador puede adjuntar soportes.")
+    if not puede_subir_facturas(usuario):
+        raise ValueError("Solo el administrador o las personas que él autorice pueden adjuntar soportes.")
     origen = Path(origen)
     ext = origen.suffix.lower()
     if ext not in {".pdf", ".jpg", ".jpeg", ".png"}:
@@ -453,8 +505,8 @@ def copia_seguridad(destino: Path):
 
 
 def importar_excel(ruta: Path, usuario: dict):
-    if not es_admin(usuario):
-        raise ValueError("Solo el administrador puede importar el Excel.")
+    if not puede_subir_facturas(usuario):
+        raise ValueError("Solo el administrador o las personas que él autorice pueden importar el Excel.")
     try:
         import openpyxl
     except ImportError as ex:
@@ -723,7 +775,7 @@ class FacturasTab(ttk.Frame):
         ttk.Button(botones, text="Limpiar", command=self.limpiar).pack(side="left", padx=2)
         self.lbl_archivo = ttk.Label(botones, text="Sin soporte seleccionado")
         self.lbl_archivo.pack(side="left", padx=8)
-        if not es_admin(self.usuario):
+        if not puede_subir_facturas(self.usuario):
             self.btn_guardar.state(["disabled"])
 
         filtros = ttk.LabelFrame(self, text="Buscar", padding=8)
@@ -761,26 +813,29 @@ class FacturasTab(ttk.Frame):
 
         self.lbl_totales = ttk.Label(self, text="", font=("Segoe UI", 10, "bold"))
         self.lbl_totales.pack(anchor="w", pady=4)
-        cols = ("tipo", "numero", "fecha", "nit", "razon", "categoria", "valor", "iva", "total", "estado", "soporte", "constancia")
+        cols = ("tipo", "numero", "fecha", "nit", "razon", "categoria", "valor", "iva", "total", "estado", "soporte", "peso", "constancia")
         self.tree = ttk.Treeview(self, columns=cols, show="headings", height=12)
         titulos = [
             ("tipo", "Tipo", 70),
             ("numero", "Número", 90),
             ("fecha", "Emisión", 90),
             ("nit", "NIT", 110),
-            ("razon", "Razón social", 180),
-            ("categoria", "Categoría", 120),
+            ("razon", "Razón social", 160),
+            ("categoria", "Categoría", 110),
             ("valor", "Antes de IVA", 100),
             ("iva", "IVA", 80),
             ("total", "Total", 90),
             ("estado", "Estado", 70),
             ("soporte", "Soporte", 70),
-            ("constancia", "Constancia", 220),
+            ("peso", "Peso soporte", 100),
+            ("constancia", "Constancia", 200),
         ]
         for key, title, width in titulos:
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width)
         self.tree.pack(fill="both", expand=True)
+        if es_admin(self.usuario):
+            self._build_usuarios()
 
     def _preview(self):
         try:
@@ -833,6 +888,7 @@ class FacturasTab(ttk.Frame):
                     f"{float(f['total']):,.0f}",
                     f["estado"],
                     "Sí" if f["soporte_ruta"] else "No",
+                    _fmt_tamano(f["soporte_tamano"]),
                     constancia,
                 ),
             )
@@ -871,8 +927,8 @@ class FacturasTab(ttk.Frame):
             messagebox.showerror("Factura", str(ex), parent=self)
 
     def adjuntar(self):
-        if not es_admin(self.usuario):
-            messagebox.showinfo("Soporte", "Solo el administrador puede adjuntar soportes.", parent=self)
+        if not puede_subir_facturas(self.usuario):
+            messagebox.showinfo("Soporte", "No está autorizado para adjuntar soportes.", parent=self)
             return
         path = filedialog.askopenfilename(
             parent=self,
@@ -992,3 +1048,117 @@ class FacturasTab(ttk.Frame):
         self.lbl_archivo.config(text="Sin soporte seleccionado")
         self.btn_guardar.config(text="Guardar factura")
         self._preview()
+
+    def _build_usuarios(self):
+        box = ttk.LabelFrame(self, text="Usuarios (solo administrador)", padding=8)
+        box.pack(fill="x", pady=8)
+        ttk.Label(
+            box,
+            text="Cree usuarios. Solo el administrador y quienes él autorice pueden subir facturas y soportes.",
+        ).pack(anchor="w")
+        grid = ttk.Frame(box)
+        grid.pack(fill="x", pady=4)
+        self.u_user = ttk.Entry(grid, width=16)
+        self.u_nombre = ttk.Entry(grid, width=20)
+        self.u_pass = ttk.Entry(grid, width=16, show="*")
+        self.u_pass2 = ttk.Entry(grid, width=16, show="*")
+        self.u_facturar = tk.BooleanVar(value=True)
+        for i, (txt, w) in enumerate(
+            [
+                ("Usuario", self.u_user),
+                ("Nombre", self.u_nombre),
+                ("Contraseña", self.u_pass),
+                ("Confirmar", self.u_pass2),
+            ]
+        ):
+            ttk.Label(grid, text=txt).grid(row=0, column=i, sticky="w", padx=4)
+            w.grid(row=1, column=i, padx=4)
+        ttk.Checkbutton(grid, text="Puede subir facturas", variable=self.u_facturar).grid(row=1, column=4, padx=8)
+        ttk.Button(grid, text="Crear usuario", command=self.crear_usuario_ui).grid(row=1, column=5, padx=8)
+        self.tree_users = ttk.Treeview(
+            box, columns=("usuario", "nombre", "rol", "facturas", "estado"), show="headings", height=4
+        )
+        for c, t, w in [
+            ("usuario", "Usuario", 120),
+            ("nombre", "Nombre", 160),
+            ("rol", "Rol", 110),
+            ("facturas", "Puede facturar", 110),
+            ("estado", "Estado", 80),
+        ]:
+            self.tree_users.heading(c, text=t)
+            self.tree_users.column(c, width=w)
+        self.tree_users.pack(fill="x", pady=4)
+        btns = ttk.Frame(box)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Autorizar / quitar facturas", command=self.toggle_facturar_sel).pack(side="left", padx=2)
+        ttk.Button(btns, text="Activar / desactivar", command=self.toggle_activo_sel).pack(side="left", padx=2)
+        self.refresh_usuarios()
+
+    def crear_usuario_ui(self):
+        if self.u_pass.get() != self.u_pass2.get():
+            messagebox.showerror("Usuarios", "Las contraseñas no coinciden.", parent=self)
+            return
+        try:
+            crear_usuario(
+                self.u_user.get(),
+                self.u_nombre.get(),
+                self.u_pass.get(),
+                rol="consulta",
+                puede_facturar=self.u_facturar.get(),
+            )
+        except ValueError as ex:
+            messagebox.showerror("Usuarios", str(ex), parent=self)
+            return
+        self.u_user.delete(0, "end")
+        self.u_nombre.delete(0, "end")
+        self.u_pass.delete(0, "end")
+        self.u_pass2.delete(0, "end")
+        self.refresh_usuarios()
+        messagebox.showinfo("Usuarios", "Usuario creado. La contraseña quedó cifrada.", parent=self)
+
+    def refresh_usuarios(self):
+        if not hasattr(self, "tree_users"):
+            return
+        for i in self.tree_users.get_children():
+            self.tree_users.delete(i)
+        for u in listar_usuarios():
+            puede = u["puede_facturar"] if "puede_facturar" in u.keys() else 0
+            self.tree_users.insert(
+                "",
+                "end",
+                iid=str(u["id"]),
+                values=(
+                    u["usuario"],
+                    u["nombre"],
+                    u["rol"],
+                    "Sí" if puede or u["rol"] == "administrador" else "No",
+                    "Activo" if u["activo"] else "Inactivo",
+                ),
+            )
+
+    def toggle_facturar_sel(self):
+        sel = self.tree_users.selection()
+        if not sel:
+            messagebox.showinfo("Usuarios", "Seleccione un usuario.", parent=self)
+            return
+        uid = int(sel[0])
+        fila = next(u for u in listar_usuarios() if u["id"] == uid)
+        if fila["rol"] == "administrador":
+            messagebox.showinfo("Usuarios", "El administrador siempre puede subir facturas.", parent=self)
+            return
+        puede = fila["puede_facturar"] if "puede_facturar" in fila.keys() else 0
+        asignar_puede_facturar(uid, not puede)
+        self.refresh_usuarios()
+
+    def toggle_activo_sel(self):
+        sel = self.tree_users.selection()
+        if not sel:
+            messagebox.showinfo("Usuarios", "Seleccione un usuario.", parent=self)
+            return
+        uid = int(sel[0])
+        fila = next(u for u in listar_usuarios() if u["id"] == uid)
+        if fila["usuario"] == self.usuario.get("usuario"):
+            messagebox.showinfo("Usuarios", "No puede desactivarse a sí mismo.", parent=self)
+            return
+        cambiar_activo_usuario(uid, not fila["activo"])
+        self.refresh_usuarios()
